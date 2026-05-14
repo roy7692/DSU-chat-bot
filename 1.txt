@@ -1,0 +1,483 @@
+import streamlit as st
+import requests
+import json
+import hashlib
+import time
+import datetime
+from collections import deque
+
+# ─────────────────────────── CONFIG ───────────────────────────
+OLLAMA_URL = "http://localhost:11434/api/generate"
+
+MODELS = {
+    "⚡ Llama 3 (Fast)":    "llama3",
+    "🎯 Mistral 7B (Accurate)": "mistral",
+    "🌟 Gemma 2 (Balanced)": "gemma2",
+}
+
+CACHE_SIZE = 200
+
+DSU_CONTEXT = """
+Dayananda Sagar University (DSU), Bangalore — Founded 2014
+
+ACADEMICS:
+- B.Tech: CSE, AI/ML, ECE, Mechanical, Civil, Biotech, IoT
+- MBA, BBA, BCA, MCA (2-year and lateral entry options)
+- Law (BA LLB, BBA LLB), Design, Health Sciences, Pure Sciences
+- PhD programs in Engineering, Management, Sciences
+
+ADMISSIONS:
+- Engineering: KCET, COMEDK, JEE Main, DSAT (DSU's own test)
+- MBA: CAT, MAT, XAT, CMAT, KMAT
+- Law: CLAT, LSAT India, DSAT
+- Process: Online application → Document verification → Counseling → Admission
+- Application portal: https://apply.dsu.edu.in
+
+FEES (2024–25):
+- B.Tech CSE/AI/ECE: ₹3.5L–₹4L/year
+- B.Tech other branches: ₹2.5L–₹3L/year
+- MBA: ₹3L–₹5L/year
+- BCA/BBA: ₹1.5L–₹2L/year
+- Scholarships: Merit-based (up to 100%), sports, SC/ST waivers, management quota
+
+PLACEMENTS (2023–24 batch):
+- Overall placement rate: 85%+
+- Average CTC: ₹6–7 LPA
+- Highest CTC: ₹44 LPA
+- Top recruiters: Amazon, Microsoft, Infosys, TCS, Wipro, Accenture, Deloitte, IBM
+- DSU Career Center offers resume workshops, mock interviews, aptitude training
+
+CAMPUS & INFRASTRUCTURE:
+- 40-acre campus in Kudlu Gate, Bangalore
+- Smart classrooms with IoT-enabled learning
+- Central Research Library (1.5 lakh+ books, e-journals)
+- Innovation & Incubation Center (DSU-iHub)
+- Sports complex: basketball, cricket, football, badminton, gym
+- Medical center on campus
+
+HOSTEL:
+- Separate boys/girls hostels
+- AC and non-AC room options
+- 24/7 WiFi (1 Gbps campus internet)
+- Hygienic mess with vegetarian & non-vegetarian options
+- CCTV surveillance, security personnel
+
+EXAMS & RESULTS:
+- Results portal: https://results.dsu.edu.in
+- Exam schedule: https://exam.dsu.edu.in
+- Re-evaluation and challenge valuation available
+- Grading: 10-point CGPA system (CBCS)
+
+EVENTS & CLUBS:
+- Spandan (annual cultural fest)
+- Technova (tech fest)
+- 40+ student clubs: coding, robotics, NSS, NCC, photography, dance, drama
+- Hackathons, paper presentations, startup bootcamps
+
+CONTACT:
+- Website: https://dsu.edu.in
+- Admissions: admissions@dsu.edu.in | +91-80-49021000
+- Address: Kudlu Gate, Hosur Road, Bangalore – 560068
+"""
+
+QUICK_PROMPTS = [
+    "What B.Tech branches are available?",
+    "Fee structure for CSE 2024",
+    "Placement stats and top companies",
+    "Hostel facilities and fees",
+    "How to apply to DSU?",
+    "Scholarship options available",
+    "Campus facilities overview",
+    "Contact admissions office",
+]
+
+# ─────────────────────────── MEMORY ───────────────────────────
+class Memory:
+    def __init__(self, max_len=8):
+        self.history = deque(maxlen=max_len)
+
+    def add(self, role, content):
+        self.history.append((role, content))
+
+    def get_context(self):
+        return "\n".join([f"{r}: {c}" for r, c in self.history])
+
+    def clear(self):
+        self.history.clear()
+
+    def to_list(self):
+        return list(self.history)
+
+# ─────────────────────────── CACHE ───────────────────────────
+def _cache():
+    if "response_cache" not in st.session_state:
+        st.session_state.response_cache = {}
+    return st.session_state.response_cache
+
+def cache_key(user_input, context, model):
+    return hashlib.md5(f"{user_input.lower().strip()}|{context[-400:]}|{model}".encode()).hexdigest()
+
+def get_cache(key):
+    return _cache().get(key)
+
+def set_cache(key, value):
+    c = _cache()
+    if len(c) > CACHE_SIZE:
+        oldest = next(iter(c))
+        del c[oldest]
+    c[key] = value
+
+# ─────────────────────────── OLLAMA ───────────────────────────
+def stream_ollama(prompt, model, temperature=0.3):
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "stream": True,
+        "options": {"temperature": temperature, "num_ctx": 2048},
+    }
+    try:
+        res = requests.post(OLLAMA_URL, json=payload, stream=True, timeout=60)
+        res.raise_for_status()
+        for line in res.iter_lines():
+            if line:
+                data = json.loads(line.decode())
+                token = data.get("response", "")
+                yield token
+                if data.get("done"):
+                    break
+    except requests.exceptions.ConnectionError:
+        yield "⚠️ **Cannot connect to Ollama.** Make sure it's running: `ollama serve`"
+    except requests.exceptions.Timeout:
+        yield "⚠️ **Request timed out.** The model took too long to respond."
+    except Exception as e:
+        yield f"⚠️ **Unexpected error:** {e}"
+
+# ─────────────────────────── RESPONSE ENGINE ───────────────────────────
+def build_prompt(user_input, context, tone):
+    tone_instruction = {
+        "Friendly 😊":   "Be warm, encouraging, and conversational.",
+        "Formal 🎓":     "Be professional, precise, and academic.",
+        "Concise ⚡":    "Be extremely brief — answer in 2-3 sentences max.",
+    }.get(tone, "Be helpful and clear.")
+
+    return f"""You are an expert AI assistant for Dayananda Sagar University (DSU), Bangalore.
+
+TONE: {tone_instruction}
+
+STRICT RULES:
+1. Answer ONLY DSU-related questions using the knowledge below.
+2. If the question is unrelated to DSU, reply: "I'm only able to answer DSU-related queries. Please visit https://dsu.edu.in for other information."
+3. If information is not in the knowledge base, say so honestly and direct them to the official website.
+4. Always be helpful, accurate, and student-friendly.
+5. For fees, placements, or admission cut-offs, remind users that official numbers may vary — verify at dsu.edu.in.
+
+DSU KNOWLEDGE BASE:
+{DSU_CONTEXT}
+
+CONVERSATION HISTORY:
+{context}
+
+User: {user_input}
+Assistant:"""
+
+
+def generate_response(user_input, model_key, tone, stream_box):
+    model_id = MODELS[model_key]
+    context = st.session_state.memory.get_context()
+    key = cache_key(user_input, context, model_id)
+
+    cached = get_cache(key)
+    if cached:
+        st.session_state.cache_hits += 1
+        stream_box.markdown(cached + "\n\n*⚡ (cached response)*")
+        return cached
+
+    prompt = build_prompt(user_input, context, tone)
+    full = ""
+    for token in stream_ollama(prompt, model_id, temperature=st.session_state.temperature):
+        full += token
+        stream_box.markdown(full + "▌")
+
+    if len(full.strip()) < 15:
+        full = "I couldn't generate a strong answer for that. Please visit **https://dsu.edu.in** or contact admissions@dsu.edu.in."
+
+    stream_box.markdown(full)
+    set_cache(key, full)
+    st.session_state.total_tokens += len(full.split())
+    return full
+
+# ─────────────────────────── INIT ───────────────────────────
+st.set_page_config(
+    page_title="DSU AI Assistant",
+    page_icon="🎓",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+defaults = {
+    "messages": [],
+    "memory": Memory(),
+    "cache_hits": 0,
+    "total_queries": 0,
+    "total_tokens": 0,
+    "session_start": datetime.datetime.now(),
+    "response_cache": {},
+    "temperature": 0.3,
+    "show_timestamps": True,
+    "show_feedback": True,
+    "feedback": {},
+}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
+# ─────────────────────────── THEME CSS ───────────────────────────
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap');
+
+.stApp { background: #0a0a0f; font-family: 'Inter', sans-serif; }
+header, footer { visibility: hidden; }
+
+/* Sidebar */
+section[data-testid="stSidebar"] {
+    background: #111118 !important;
+    border-right: 1px solid #1e1e2e;
+}
+
+/* Chat bubbles */
+.user-bubble {
+    background: linear-gradient(135deg, #1a6fdb, #0e4fa8);
+    color: #fff;
+    padding: 12px 16px;
+    border-radius: 18px 18px 4px 18px;
+    margin: 4px 0;
+    max-width: 78%;
+    float: right;
+    clear: both;
+    font-size: 15px;
+    line-height: 1.55;
+    box-shadow: 0 2px 12px rgba(26,111,219,0.3);
+}
+.bot-bubble {
+    background: #1a1a26;
+    color: #dde1f0;
+    padding: 12px 16px;
+    border-radius: 18px 18px 18px 4px;
+    margin: 4px 0;
+    max-width: 78%;
+    float: left;
+    clear: both;
+    font-size: 15px;
+    line-height: 1.55;
+    border: 1px solid #2a2a3e;
+}
+.clearfix { clear: both; margin-bottom: 16px; }
+
+/* Timestamp */
+.ts { font-size: 11px; color: #555; margin: 2px 4px; }
+
+/* Quick prompt chips */
+.chip-row { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.chip {
+    background: #1a1a26;
+    color: #8899cc;
+    border: 1px solid #2a2a3e;
+    padding: 6px 14px;
+    border-radius: 20px;
+    font-size: 13px;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+.chip:hover { background: #1a6fdb22; border-color: #1a6fdb; color: #6aabff; }
+
+/* Metric cards */
+.metric-row { display: flex; gap: 10px; margin: 8px 0; }
+.metric-card {
+    flex: 1;
+    background: #14141e;
+    border: 1px solid #2a2a3e;
+    border-radius: 10px;
+    padding: 10px;
+    text-align: center;
+}
+.metric-val { font-size: 22px; font-weight: 600; color: #6aabff; }
+.metric-lbl { font-size: 11px; color: #555; margin-top: 2px; }
+
+/* Source badge */
+.source-badge {
+    display: inline-block;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 10px;
+    background: #1a2640;
+    color: #6aabff;
+    border: 1px solid #2a3a60;
+    margin-top: 6px;
+}
+
+/* Feedback buttons */
+.fb { font-size: 13px; color: #555; }
+
+/* Page title */
+.page-title {
+    text-align: center;
+    color: #dde1f0;
+    font-size: 26px;
+    font-weight: 600;
+    margin-bottom: 4px;
+    letter-spacing: -0.3px;
+}
+.page-sub { text-align: center; color: #666; font-size: 14px; margin-bottom: 20px; }
+
+h1, h2, h3 { color: #dde1f0 !important; }
+textarea, input { background: #1a1a26 !important; color: #dde1f0 !important; }
+</style>
+""", unsafe_allow_html=True)
+
+# ─────────────────────────── SIDEBAR ───────────────────────────
+with st.sidebar:
+    st.markdown("### 🎓 DSU Assistant")
+    st.divider()
+
+    # Model selector
+    model_key = st.selectbox("Model", list(MODELS.keys()), index=0)
+
+    # Tone selector
+    tone = st.selectbox("Response tone", ["Friendly 😊", "Formal 🎓", "Concise ⚡"])
+
+    # Temperature
+    st.session_state.temperature = st.slider(
+        "Creativity", 0.0, 1.0, st.session_state.temperature, 0.1,
+        help="Lower = factual, Higher = creative"
+    )
+
+    st.divider()
+
+    # Settings toggles
+    st.markdown("**Display**")
+    st.session_state.show_timestamps = st.toggle("Show timestamps", st.session_state.show_timestamps)
+    st.session_state.show_feedback = st.toggle("Show feedback buttons", st.session_state.show_feedback)
+
+    st.divider()
+
+    # Session stats
+    st.markdown("**Session stats**")
+    uptime = datetime.datetime.now() - st.session_state.session_start
+    col1, col2 = st.columns(2)
+    col1.metric("Queries", st.session_state.total_queries)
+    col2.metric("Cache hits", st.session_state.cache_hits)
+    st.caption(f"Session: {str(uptime).split('.')[0]}")
+    st.caption(f"~{st.session_state.total_tokens} tokens used")
+
+    st.divider()
+
+    # Export chat
+    if st.button("📥 Export chat (.txt)", use_container_width=True):
+        chat_export = "\n\n".join([
+            f"[{m['time']}] {m['role'].upper()}:\n{m['content']}"
+            for m in st.session_state.messages
+        ])
+        st.download_button(
+            "⬇ Download",
+            data=chat_export,
+            file_name=f"dsu_chat_{datetime.date.today()}.txt",
+            mime="text/plain",
+            use_container_width=True,
+        )
+
+    # Clear
+    if st.button("🧹 Clear chat", use_container_width=True):
+        st.session_state.messages = []
+        st.session_state.memory.clear()
+        st.session_state.total_queries = 0
+        st.session_state.cache_hits = 0
+        st.session_state.total_tokens = 0
+        st.session_state.feedback = {}
+        st.rerun()
+
+# ─────────────────────────── MAIN UI ───────────────────────────
+st.markdown('<div class="page-title">🎓 DSU AI Assistant</div>', unsafe_allow_html=True)
+st.markdown('<div class="page-sub">Ask anything about Dayananda Sagar University</div>', unsafe_allow_html=True)
+
+# Quick prompt chips (shown only when chat is empty)
+if not st.session_state.messages:
+    st.markdown('<div class="chip-row">' +
+        "".join([f'<span class="chip">{p}</span>' for p in QUICK_PROMPTS]) +
+        '</div>', unsafe_allow_html=True)
+    st.caption("👆 Click a suggestion or type your question below")
+
+# ─── Render chat history ───
+for i, msg in enumerate(st.session_state.messages):
+    ts = f'<div class="ts">{msg["time"]}</div>' if st.session_state.show_timestamps else ""
+
+    if msg["role"] == "user":
+        st.markdown(f"""
+        <div class="user-bubble">{msg['content']}</div>
+        <div style="clear:both;text-align:right">{ts}</div>
+        <div class="clearfix"></div>
+        """, unsafe_allow_html=True)
+    else:
+        st.markdown(f"""
+        <div class="bot-bubble">
+            {msg['content']}
+            <div><span class="source-badge">DSU Knowledge Base</span></div>
+        </div>
+        {ts}
+        <div class="clearfix"></div>
+        """, unsafe_allow_html=True)
+
+        # Feedback (per-message)
+        if st.session_state.show_feedback:
+            fb_key = f"fb_{i}"
+            col1, col2, col3 = st.columns([1, 1, 8])
+            if col1.button("👍", key=f"up_{i}", help="Helpful"):
+                st.session_state.feedback[fb_key] = "up"
+            if col2.button("👎", key=f"dn_{i}", help="Not helpful"):
+                st.session_state.feedback[fb_key] = "down"
+            if fb_key in st.session_state.feedback:
+                col3.caption("✅ Thanks for the feedback!")
+
+# ─── Quick prompts as real buttons (always visible) ───
+if st.session_state.messages:
+    with st.expander("💡 Quick prompts"):
+        cols = st.columns(4)
+        for j, p in enumerate(QUICK_PROMPTS):
+            if cols[j % 4].button(p, key=f"qp_{j}", use_container_width=True):
+                st.session_state._quick_prompt = p
+                st.rerun()
+
+# ─── Input area ───
+col_input, col_btn = st.columns([6, 1])
+user_input = col_input.chat_input("Message DSU Assistant...")
+
+# Handle quick prompt injection
+if hasattr(st.session_state, "_quick_prompt"):
+    user_input = st.session_state._quick_prompt
+    del st.session_state._quick_prompt
+
+# ─────────────────────────── PROCESS INPUT ───────────────────────────
+if user_input:
+    now = datetime.datetime.now().strftime("%H:%M")
+
+    st.session_state.messages.append({
+        "role": "user",
+        "content": user_input,
+        "time": now,
+    })
+    st.session_state.memory.add("User", user_input)
+    st.session_state.total_queries += 1
+
+    # Streaming response
+    with st.chat_message("assistant", avatar="🎓"):
+        stream_box = st.empty()
+        response = generate_response(user_input, model_key, tone, stream_box)
+
+    st.session_state.messages.append({
+        "role": "assistant",
+        "content": response,
+        "time": now,
+    })
+    st.session_state.memory.add("Assistant", response)
+
+    st.rerun()
